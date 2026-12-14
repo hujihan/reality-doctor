@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.DS_Store
+
+# Never commit real configs or credentials
+*.pem
+*.key
+config.json
+config.yaml
+config.yml
+.env

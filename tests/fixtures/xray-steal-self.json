@@ -1,0 +1,29 @@
+{
+  // Sanitized fixture: steal-self REALITY, zero-log. All values are fake.
+  "log": { "access": "none", "error": "none", "loglevel": "none" },
+  "inbounds": [
+    {
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          { "id": "00000000-1111-2222-3333-444444444444", "flow": "xtls-rprx-vision" }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "127.0.0.1:8443",
+          "xver": 0,
+          "serverNames": ["node.example.com"],
+          "privateKey": "FAKE_PRIVATE_KEY_DO_NOT_USE_0000000000000000000",
+          "shortIds": ["0123456789abcdef"]
+        }
+      }
+    }
+  ],
+  "outbounds": [{ "protocol": "freedom" }]
+}

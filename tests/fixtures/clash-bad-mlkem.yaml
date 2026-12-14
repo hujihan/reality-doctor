@@ -1,0 +1,23 @@
+# Sanitized fixture: MLKEM768 flag at proxy top level (silently ignored
+# by mihomo) and missing udp / packet-encoding. All values are fake.
+mixed-port: 7890
+mode: rule
+
+proxies:
+  - name: "LA-Reality"
+    type: vless
+    server: 203.0.113.10
+    port: 443
+    uuid: 00000000-1111-2222-3333-444444444444
+    network: tcp
+    tls: true
+    flow: xtls-rprx-vision
+    servername: node.example.com
+    client-fingerprint: chrome
+    support-x25519mlkem768: true
+    reality-opts:
+      public-key: FAKE_PUBLIC_KEY_DO_NOT_USE_000000000000000000000
+      short-id: "0123456789abcdef"
+
+rules:
+  - MATCH,DIRECT

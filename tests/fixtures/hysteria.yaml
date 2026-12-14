@@ -1,0 +1,20 @@
+# Sanitized fixture. All values are fake.
+listen: :8443
+
+tls:
+  cert: /etc/hysteria/cert.pem
+  key: /etc/hysteria/key.pem
+
+auth:
+  type: password
+  password: FAKE_PASSWORD_DO_NOT_USE
+
+masquerade:
+  type: file
+  file:
+    dir: /var/www/decoy
+
+obfs:
+  type: salamander
+  salamander:
+    password: FAKE_OBFS_PASSWORD_DO_NOT_USE
