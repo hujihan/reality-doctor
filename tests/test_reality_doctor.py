@@ -17,6 +17,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 FAKE_SECRETS = (
     "FAKE_PRIVATE_KEY", "FAKE_PASSWORD", "FAKE_OBFS_PASSWORD",
     "00000000-1111-2222-3333-444444444444",
+    "admin@example.com",
 )
 
 
@@ -72,6 +73,115 @@ class HysteriaTests(unittest.TestCase):
             self.assertIn(rd.FAIL, statuses(report, "No authentication"))
 
 
+
+class SingBoxTests(unittest.TestCase):
+    def test_steal_self_passes(self):
+        report, certs = rd.Report(), []
+        rd.check_singbox(report, FIXTURES / "singbox-steal-self.json", certs)
+        self.assertIn(rd.PASS, statuses(report, "handshake.server is local"))
+        self.assertIn(rd.PASS, statuses(report, "zero-log"))
+        self.assertIn(rd.PASS, statuses(report, "users configured"))
+        self.assertIn(rd.PASS, statuses(report, "private_key configured"))
+        self.assertIn(rd.PASS, statuses(report, "TLS enabled"))
+        self.assertFalse(report.has_fail)
+        text = rd.render_text(report) + rd.render_json(report)
+        for secret in FAKE_SECRETS:
+            self.assertNotIn(secret, text)
+
+    def test_big_cdn_handshake_fails(self):
+        report, certs = rd.Report(), []
+        rd.check_singbox(
+            report, FIXTURES / "singbox-external-handshake.json", certs)
+        self.assertIn(rd.FAIL, statuses(report, "handshake.server is a big CDN"))
+        self.assertIn(rd.WARN, statuses(report, "Logging"))
+        self.assertIn(rd.WARN, statuses(report, "no users configured"))
+        self.assertIn(rd.FAIL, statuses(report, "TLS not enabled"))
+        self.assertTrue(report.has_fail)
+        text = rd.render_text(report)
+        for secret in FAKE_SECRETS:
+            self.assertNotIn(secret, text)
+
+
+class XverTests(unittest.TestCase):
+    def _report_for_dest(self, dest):
+        cfg = {
+            "log": {"access": "none", "error": "none", "loglevel": "none"},
+            "inbounds": [{
+                "port": 443, "protocol": "vless",
+                "settings": {"clients": [], "decryption": "none"},
+                "streamSettings": {
+                    "network": "tcp", "security": "reality",
+                    "realitySettings": {
+                        "dest": dest, "xver": 1,
+                        "serverNames": ["node.example.com"],
+                        "privateKey": "FAKE_PRIVATE_KEY_DO_NOT_USE",
+                        "shortIds": ["0123456789abcdef"],
+                    },
+                },
+            }],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            report = rd.Report()
+            rd.check_xray(report, p)
+            return report
+
+    def test_xver_local_dest_is_info(self):
+        report = self._report_for_dest("127.0.0.1:8443")
+        self.assertIn(rd.INFO, statuses(report, "xver=1"))
+
+    def test_xver_external_dest_warns(self):
+        report = self._report_for_dest("203.0.113.10:443")
+        self.assertIn(rd.WARN, statuses(report, "xver=1"))
+
+
+class HysteriaAcmeTests(unittest.TestCase):
+    def test_acme_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.yaml"
+            p.write_text(
+                "listen: :8443\n\n"
+                "acme:\n"
+                "  domains:\n"
+                "    - node.example.com\n"
+                "  email: admin@example.com\n\n"
+                "auth:\n"
+                "  type: password\n"
+                "  password: FAKE_PASSWORD_DO_NOT_USE\n\n"
+                "masquerade:\n"
+                "  type: file\n"
+                "  file:\n"
+                "    dir: /var/www/decoy\n",
+                encoding="utf-8")
+            report, certs = rd.Report(), []
+            rd.check_hysteria(report, p, certs)
+            self.assertIn(rd.PASS, statuses(report, "ACME domains"))
+            self.assertIn(rd.PASS, statuses(report, "ACME email"))
+            self.assertIn(rd.INFO, statuses(report, "managed by ACME"))
+            self.assertNotIn(rd.WARN, statuses(report, "No tls section"))
+            self.assertFalse(report.has_fail)
+            text = rd.render_text(report) + rd.render_json(report)
+            for secret in FAKE_SECRETS:
+                self.assertNotIn(secret, text)
+
+    def test_acme_missing_email_warns(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.yaml"
+            p.write_text(
+                "listen: :8443\n\n"
+                "acme:\n"
+                "  domains:\n"
+                "    - node.example.com\n\n"
+                "auth:\n"
+                "  type: password\n"
+                "  password: FAKE_PASSWORD_DO_NOT_USE\n",
+                encoding="utf-8")
+            report, certs = rd.Report(), []
+            rd.check_hysteria(report, p, certs)
+            self.assertIn(rd.WARN, statuses(report, "ACME email missing"))
+
+
 class ClashTests(unittest.TestCase):
     def test_good_config_passes(self):
         report = rd.Report()
@@ -125,6 +235,17 @@ class CliTests(unittest.TestCase):
     def test_exit_code_fail(self):
         code, _, _ = self.run_cli([
             "--xray", str(FIXTURES / "xray-external-dest.json"),
+            "--no-host-checks"])
+        self.assertEqual(code, 1)
+
+    def test_singbox_exit_codes(self):
+        code, out, _ = self.run_cli([
+            "--singbox", str(FIXTURES / "singbox-steal-self.json"),
+            "--no-host-checks"])
+        self.assertEqual(code, 0)
+        self.assertIn("[sing-box]", out)
+        code, _, _ = self.run_cli([
+            "--singbox", str(FIXTURES / "singbox-external-handshake.json"),
             "--no-host-checks"])
         self.assertEqual(code, 1)
 

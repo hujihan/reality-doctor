@@ -1,0 +1,41 @@
+{
+  // Sanitized fixture: steal-self REALITY + Hysteria2, zero-log. All values are fake.
+  "log": { "disabled": true },
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-in",
+      "listen": "::",
+      "listen_port": 443,
+      "users": [
+        { "name": "user1", "uuid": "00000000-1111-2222-3333-444444444444", "flow": "xtls-rprx-vision" }
+      ],
+      "tls": {
+        "enabled": true,
+        "server_name": "node.example.com",
+        "reality": {
+          "enabled": true,
+          "handshake": { "server": "127.0.0.1", "server_port": 8443 },
+          "private_key": "FAKE_PRIVATE_KEY_DO_NOT_USE_0000000000000000000",
+          "short_id": ["0123456789abcdef"]
+        }
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2-in",
+      "listen": "::",
+      "listen_port": 8443,
+      "users": [
+        { "name": "user1", "password": "FAKE_PASSWORD_DO_NOT_USE" }
+      ],
+      "tls": {
+        "enabled": true,
+        "server_name": "node.example.com",
+        "certificate_path": "/etc/sing-box/cert.pem",
+        "key_path": "/etc/sing-box/key.pem"
+      }
+    }
+  ],
+  "outbounds": [{ "type": "direct", "tag": "direct" }]
+}

@@ -1,8 +1,8 @@
 # reality-doctor
 
-**A read-only security audit for self-hosted Xray (VLESS+REALITY) and
-Hysteria2 nodes — one Python file, standard library only, works offline,
-never prints your secrets.**
+**A read-only security audit for self-hosted Xray and sing-box
+(VLESS+REALITY) and Hysteria2 nodes — one Python file, standard library
+only, works offline, never prints your secrets.**
 
 ## Why
 
@@ -15,7 +15,10 @@ Two failure classes keep biting people who self-host proxy nodes:
    server as a relay to that target and burn your bandwidth — no UUID,
    no key, and panel traffic stats may not even show it. The safe setup
    is *steal-self*: point `dest` at your own local decoy
-   (e.g. `127.0.0.1:8443`). reality-doctor checks which one you have.
+   (e.g. `127.0.0.1:8443`). reality-doctor checks which one you have —
+   for Xray (`dest`) and for sing-box (`tls.reality.handshake.server`)
+   alike. It also flags Xray `xver` (PROXY protocol) pointed at a
+   non-local dest.
 
 2. **MLKEM768 client breakage.** Xray 26.7.11+ REALITY servers require
    the X25519MLKEM768 key share. In mihomo/Clash configs,
@@ -24,7 +27,8 @@ Two failure classes keep biting people who self-host proxy nodes:
    fail. reality-doctor catches the misplacement, plus missing
    `udp: true` / `packet-encoding: xudp` on VLESS nodes.
 
-It also checks zero-log settings, Hysteria2 auth/masquerade/TLS paths,
+It also checks zero-log settings, sing-box inbound users and Hysteria2
+TLS, Hysteria2 auth/masquerade/TLS paths (including ACME mode),
 certificate expiry, subscription-file permissions (the classic
 "uploaded as 640, nginx returns 403"), fail2ban, BBR/fq, UFW, and
 listening sockets.
@@ -43,6 +47,7 @@ Or point it at configs explicitly:
 ```bash
 python3 reality_doctor.py \
   --xray /usr/local/etc/xray/config.json \
+  --singbox /etc/sing-box/config.json \
   --hysteria /etc/hysteria/config.yaml \
   --clash ~/.config/mihomo/config.yaml \
   --file-perm /var/www/subs/miku.yaml
@@ -64,7 +69,7 @@ Real output from running it against this repo's test fixtures
 $ python3 reality_doctor.py --xray tests/fixtures/xray-external-dest.json \
     --hysteria tests/fixtures/hysteria.yaml \
     --clash tests/fixtures/clash-bad-mlkem.yaml --no-host-checks
-reality-doctor 0.1.0 — read-only audit
+reality-doctor 0.2.0 — read-only audit
 
 Checked:
   - xray: tests/fixtures/xray-external-dest.json
@@ -99,8 +104,17 @@ Summary: 4 pass, 8 warn, 2 fail, 4 info
 | Xray | `limitFallbackUpload/Download` unset | INFO (fingerprint tradeoff noted) |
 | Xray | access/error logging enabled | WARN (zero-log recommended) |
 | Xray | `serverNames` / `shortIds` missing | WARN (values never printed) |
+| Xray | `xver` > 0 with a non-local `dest` | WARN (PROXY protocol to an external host); INFO if steal-self |
+| sing-box | REALITY `handshake.server` is local (steal-self) | PASS |
+| sing-box | REALITY `handshake.server` is a big CDN / popular site | FAIL (fallback-relay abuse) |
+| sing-box | REALITY `handshake.server` is another external host | WARN |
+| sing-box | logging not disabled | WARN (zero-log recommended) |
+| sing-box | authenticated inbound with no users | WARN (credentials never printed) |
+| sing-box | REALITY `private_key` missing | FAIL (value never printed) |
+| sing-box | Hysteria2 inbound TLS not enabled | FAIL |
 | Hysteria2 | no `auth` section | FAIL |
 | Hysteria2 | TLS cert/key path missing | WARN |
+| Hysteria2 | ACME mode: domains/email missing | WARN (email never printed); expiry INFO (managed by ACME) |
 | Hysteria2 | no masquerade | WARN |
 | Certificates | expired / <30 days left | FAIL / WARN |
 | Files | web-served file mode 640/600 | WARN (nginx 403 risk); 644 PASS |
@@ -135,27 +149,29 @@ never commit a real config.
 
 ## Roadmap
 
-- sing-box server config checks
-- REALITY `xver`/PROXY-protocol sanity checks
-- Certificate checks for Hysteria2 ACME mode
 - Optional `--fix` dry-run diffs (still never writes without confirmation)
+- Panel config auto-detection (3x-ui, sing-box panels)
+- More client checks (sing-box client outbounds)
 
 ## 中文说明
 
-reality-doctor 是一个只读的安全体检工具，面向自建 Xray
+reality-doctor 是一个只读的安全体检工具，面向自建 Xray、sing-box
 （VLESS+REALITY）和 Hysteria2 节点，外加 mihomo/Clash 客户端配置检查。
 单文件、仅用 Python 标准库、离线运行、不改任何配置、不打印密码/私钥/UUID。
 
-它主要防两个坑：一是 REALITY 的 `dest` 指向大厂 CDN/热门站点时，未认证
+它主要防两个坑：一是 REALITY 的 `dest`（sing-box 里是
+`tls.reality.handshake.server`）指向大厂 CDN/热门站点时，未认证
 连接会被转发过去，别人能拿你的服务器当跳板烧流量（steal-self 指向本机
-诱饵站才是安全的）；二是 mihomo 里 `support-x25519mlkem768: true` 必须
+诱饵站才是安全的），顺带查 Xray `xver` 指向外部 dest 的情况；二是
+mihomo 里 `support-x25519mlkem768: true` 必须
 写在 `reality-opts` 里面，写在代理顶层会被静默忽略，导致连不上
-Xray 26.7.11+ 的服务端。另外还查零日志、Hysteria2 认证/伪装/证书路径、
+Xray 26.7.11+ 的服务端。另外还查零日志、sing-box 入站用户与
+Hysteria2 入站 TLS、Hysteria2 认证/伪装/证书路径（含 ACME 模式）、
 证书到期、订阅文件权限（640 导致 nginx 403）、fail2ban、BBR、UFW。
 
 用法：`python3 reality_doctor.py` 自动探测常见配置路径，或用
-`--xray/--hysteria/--clash` 指定。退出码 0 无 FAIL、1 有 FAIL、2 参数/
-文件错误，可放进 cron 做守卫。
+`--xray/--singbox/--hysteria/--clash` 指定。退出码 0 无 FAIL、1 有
+FAIL、2 参数/文件错误，可放进 cron 做守卫。
 
 ## License
 

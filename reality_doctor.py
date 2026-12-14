@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""reality-doctor — read-only security audit for self-hosted Xray/Hysteria2 nodes.
+"""reality-doctor — read-only security audit for self-hosted Xray/sing-box/Hysteria2 nodes.
 
 Single file, Python 3 standard library only, works offline, never modifies
 anything, and never prints secrets (passwords, private keys, UUIDs).
 
 Usage:
-    python3 reality_doctor.py [--xray PATH] [--hysteria PATH]
-                              [--clash PATH] [--cert PATH ...]
+    python3 reality_doctor.py [--xray PATH] [--singbox PATH]
+                              [--hysteria PATH] [--clash PATH]
+                              [--cert PATH ...]
                               [--file-perm PATH ...] [--json]
                               [--no-host-checks]
 
@@ -29,7 +30,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 PASS, WARN, FAIL, INFO = "PASS", "WARN", "FAIL", "INFO"
 
@@ -49,6 +50,10 @@ DEFAULT_XRAY_PATHS = (
     "/etc/xray/config.json",
     "/usr/local/etc/xray/config.jsonc",
     "/etc/v2ray/config.json",
+)
+DEFAULT_SINGBOX_PATHS = (
+    "/etc/sing-box/config.json",
+    "/usr/local/etc/sing-box/config.json",
 )
 DEFAULT_HYSTERIA_PATHS = (
     "/etc/hysteria/config.yaml",
@@ -141,6 +146,33 @@ def run_quiet(cmd, timeout=5):
         return None
 
 
+def check_fallback_host(report, section, label, host, noun):
+    """Classify a REALITY fallback target host (Xray dest / sing-box
+    handshake.server). Returns "local", "big", or "external"."""
+    if host in LOCAL_HOSTS:
+        report.add(section, PASS, f"{label}: {noun} is local (steal-self)",
+                   f"{noun} host {host} — unauthenticated connections fall back "
+                   "to your own decoy, so there is nothing external to relay.")
+        return "local"
+    if any(m in host for m in BIG_TARGET_MARKERS):
+        report.add(section, FAIL, f"{label}: {noun} is a big CDN/popular site",
+                   f"{noun} host {host}. Unauthenticated REALITY connections are "
+                   "forwarded to the target, so anyone who finds this port can "
+                   "use your server as a relay to that site and burn your "
+                   "bandwidth — no UUID or key needed, and panel stats may "
+                   "not show the fallback traffic.",
+                   "Switch to steal-self: run a local decoy (e.g. nginx on "
+                   f"127.0.0.1:8443) and set {noun} to it.")
+        return "big"
+    report.add(section, WARN, f"{label}: {noun} is an external host",
+               f"{noun} host {host}. Unauthenticated connections fall back "
+               "to that host through your server; if it is popular or "
+               "shared, third parties can relay traffic through you.",
+               "Prefer steal-self (127.0.0.1:<decoy-port>) unless "
+               "you have a specific reason not to.")
+    return "external"
+
+
 # --------------------------------------------------------------------------
 # Xray checks
 # --------------------------------------------------------------------------
@@ -188,32 +220,38 @@ def check_xray(report: Report, path: Path) -> None:
 
         # --- dest / target ---
         dest = rs.get("dest") or rs.get("target") or ""
+        dest_kind = None
         if not dest:
             report.add(section, WARN, f"{label}: no dest/target set",
                        "Without a dest, fallback behaviour is undefined.",
                        "Point dest at a local decoy, e.g. 127.0.0.1:8443 (steal-self).")
         else:
             host = host_of(str(dest)).lower()
-            if host in LOCAL_HOSTS:
-                report.add(section, PASS, f"{label}: dest is local (steal-self)",
-                           f"dest host {host} — unauthenticated connections fall back "
-                           "to your own decoy, so there is nothing external to relay.")
-            elif any(m in host for m in BIG_TARGET_MARKERS):
-                report.add(section, FAIL, f"{label}: dest is a big CDN/popular site",
-                           f"dest host {host}. Unauthenticated REALITY connections are "
-                           "forwarded to the target, so anyone who finds this port can "
-                           "use your server as a relay to that site and burn your "
-                           "bandwidth — no UUID or key needed, and panel stats may "
-                           "not show the fallback traffic.",
-                           "Switch to steal-self: run a local decoy (e.g. nginx on "
-                           "127.0.0.1:8443) and set dest to it.")
+            dest_kind = check_fallback_host(report, section, label, host, "dest")
+
+        # --- xver / PROXY protocol ---
+        try:
+            xver = int(rs.get("xver") or 0)
+        except (TypeError, ValueError):
+            xver = 0
+        if xver > 0:
+            if dest_kind == "local":
+                report.add(section, INFO,
+                           f"{label}: xver={xver} (PROXY protocol to dest)",
+                           "Xray prepends a PROXY-protocol header when forwarding "
+                           "fallback connections to dest. That is fine if your "
+                           "local decoy expects it (e.g. nginx proxy_protocol); "
+                           "if the decoy does not, fallback connections will "
+                           "look broken.")
             else:
-                report.add(section, WARN, f"{label}: dest is an external host",
-                           f"dest host {host}. Unauthenticated connections fall back "
-                           "to that host through your server; if it is popular or "
-                           "shared, third parties can relay traffic through you.",
-                           "Prefer steal-self (dest 127.0.0.1:<decoy-port>) unless "
-                           "you have a specific reason not to.")
+                report.add(section, WARN,
+                           f"{label}: xver={xver} with a non-local dest",
+                           "Xray prepends a PROXY-protocol header when forwarding "
+                           "fallback connections to dest. An external dest does "
+                           "not expect that header, so fallback behaviour is "
+                           "risky/confusing and can fingerprint the node.",
+                           "Set xver to 0 unless dest is a local decoy that "
+                           "expects PROXY protocol.")
 
         # --- fallback rate limits ---
         if "limitFallbackUpload" in rs or "limitFallbackDownload" in rs:
@@ -246,6 +284,149 @@ def check_xray(report: Report, path: Path) -> None:
 
 
 # --------------------------------------------------------------------------
+# sing-box checks
+# --------------------------------------------------------------------------
+
+# Inbound types that authenticate users; presence is checked, never values.
+SINGBOX_AUTH_TYPES = {
+    "vless", "vmess", "trojan", "hysteria2", "tuic", "shadowtls",
+    "shadowsocks", "anytls",
+}
+
+
+def check_singbox(report: Report, path: Path, cert_paths: list) -> None:
+    section = "sing-box"
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        cfg = json.loads(strip_json_comments(raw))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot parse sing-box config {path}: {exc}") from exc
+    report.checked.append(f"singbox: {path}")
+
+    # --- logging / zero-log ---
+    log = cfg.get("log") or {}
+    if log.get("disabled") is True:
+        report.add(section, PASS, "Logging disabled (zero-log)",
+                   "log.disabled is true.")
+    else:
+        level = str(log.get("level") or "").lower()
+        detail = ("access logging can record client IPs and destinations."
+                  + (f" Current level: {level}." if level else
+                     " No log section means sing-box logs at the default level."))
+        report.add(section, WARN, "Logging appears enabled", detail,
+                   'Set "log": {"disabled": true} if you do not need logs.')
+
+    inbounds = cfg.get("inbounds") or []
+    if not inbounds:
+        report.add(section, INFO, "No inbounds found",
+                   "Nothing to audit in this sing-box config.")
+        return
+
+    for idx, ib in enumerate(inbounds, 1):
+        if not isinstance(ib, dict):
+            continue
+        ib_type = str(ib.get("type") or "unknown").lower()
+        tag = ib.get("tag")
+        label = f"Inbound '{tag}'" if tag else f"Inbound #{idx}"
+        label += f" ({ib_type}"
+        if ib.get("listen_port"):
+            label += f", port {ib['listen_port']}"
+        label += ")"
+
+        # --- users/clients presence (never print UUIDs/passwords) ---
+        if ib_type in SINGBOX_AUTH_TYPES:
+            users = ib.get("users") or ib.get("clients") or []
+            if users:
+                report.add(section, PASS, f"{label}: users configured",
+                           f"{len(users)} user(s) present "
+                           "(credentials not printed).")
+            elif ib_type == "shadowsocks" and ib.get("password"):
+                report.add(section, PASS, f"{label}: password configured",
+                           "Inbound password present (value not printed).")
+            else:
+                report.add(section, WARN, f"{label}: no users configured",
+                           "No users/clients listed for an authenticated "
+                           "inbound type; check this is intentional.",
+                           "Add at least one user with a strong credential.")
+
+        tls = ib.get("tls") or {}
+        reality = tls.get("reality") or {}
+
+        # --- REALITY handshake target ---
+        if reality.get("enabled"):
+            handshake = reality.get("handshake") or {}
+            server = handshake.get("server") or ""
+            if not server:
+                report.add(section, WARN,
+                           f"{label}: no reality handshake.server set",
+                           "Without a handshake target, fallback behaviour "
+                           "is undefined.",
+                           "Point handshake.server at a local decoy, "
+                           "e.g. 127.0.0.1 (steal-self).")
+            else:
+                host = host_of(str(server)).lower()
+                check_fallback_host(report, section, label, host,
+                                    "handshake.server")
+            if reality.get("private_key"):
+                report.add(section, PASS,
+                           f"{label}: reality private_key configured",
+                           "Private key present (value not printed).")
+            else:
+                report.add(section, FAIL,
+                           f"{label}: reality private_key missing",
+                           "REALITY is enabled but no private_key is set; "
+                           "the inbound cannot authenticate clients.",
+                           "Generate a keypair (sing-box generate "
+                           "reality-keypair) and set private_key.")
+            short_ids = reality.get("short_id")
+            if short_ids:
+                count = len(short_ids) if isinstance(short_ids, list) else 1
+                report.add(section, PASS,
+                           f"{label}: reality short_id configured",
+                           f"{count} short_id(s) present (values not printed).")
+            else:
+                report.add(section, WARN,
+                           f"{label}: reality short_id missing/empty",
+                           "An empty short_id weakens client authentication.",
+                           "Generate at least one random short_id "
+                           "(openssl rand -hex 8).")
+            if tls.get("server_name"):
+                report.add(section, PASS,
+                           f"{label}: tls server_name configured",
+                           "Server name present (value not printed).")
+            else:
+                report.add(section, WARN,
+                           f"{label}: tls server_name missing",
+                           "Clients need a server_name that matches the "
+                           "handshake target/decoy.",
+                           "Set tls.server_name to your decoy domain.")
+
+        # --- Hysteria2 inbound TLS ---
+        if ib_type == "hysteria2":
+            if tls.get("enabled"):
+                report.add(section, PASS, f"{label}: TLS enabled",
+                           "Hysteria2 inbound has TLS enabled.")
+            else:
+                report.add(section, FAIL, f"{label}: TLS not enabled",
+                           "Hysteria2 requires TLS; without it clients "
+                           "cannot verify the server (and sing-box may "
+                           "refuse to start the inbound).",
+                           "Enable tls with a valid certificate.")
+            for key in ("certificate_path", "key_path"):
+                cert_file = tls.get(key)
+                if cert_file:
+                    exists = Path(str(cert_file)).exists()
+                    report.add(section, PASS if exists else WARN,
+                               f"{label}: TLS {key} "
+                               f"{'exists' if exists else 'not found'}",
+                               str(cert_file),
+                               "" if exists else "Check the path and that "
+                               "cert renewal copies the new files here.")
+                    if key == "certificate_path" and exists:
+                        cert_paths.append(Path(str(cert_file)))
+
+
+# --------------------------------------------------------------------------
 # Hysteria2 checks (line-based YAML, no yaml library)
 # --------------------------------------------------------------------------
 
@@ -257,6 +438,11 @@ def _yaml_top_sections(lines):
         if not line.strip():
             continue
         indent = len(line) - len(line.lstrip())
+        item = re.match(r"^\s*-\s+(.*)$", line)
+        if item and current is not None and indent > 0:
+            sections[current].append(
+                (indent, "-", item.group(1).strip().strip("'\"")))
+            continue
         m = re.match(r"^\s*([\w-]+)\s*:\s*(.*)$", line)
         if not m:
             continue
@@ -301,6 +487,35 @@ def check_hysteria(report: Report, path: Path, cert_paths: list) -> None:
                    "Anyone who finds the port could use this node.",
                    "Add an auth section (type: password) with a strong password.")
 
+    # ACME mode: Hysteria2 obtains/renews the certificate itself, so
+    # there are no tls cert/key paths to check.
+    acme_entries = sections.get("acme", [])
+    if "acme" in sections and "tls" not in sections:
+        domains_present = any(
+            (k == "domains" and v) or k == "-" for _, k, v in acme_entries)
+        email_present = any(k == "email" and v for _, k, v in acme_entries)
+        if domains_present:
+            report.add(section, PASS, "ACME domains configured",
+                       "acme.domains present (values not printed).")
+        else:
+            report.add(section, WARN, "ACME domains missing",
+                       "ACME mode needs at least one domain to issue a "
+                       "certificate for.",
+                       "Set acme.domains to your node's domain.")
+        if email_present:
+            report.add(section, PASS, "ACME email configured",
+                       "acme.email present (value not printed).")
+        else:
+            report.add(section, WARN, "ACME email missing",
+                       "Let's Encrypt expiry/problem notices go to "
+                       "acme.email; without it you may miss failures.",
+                       "Set acme.email to an address you read.")
+        report.add(section, INFO, "Certificate managed by ACME",
+                   "Hysteria2 obtains and renews the certificate via "
+                   "ACME, so expiry cannot be checked from the config "
+                   "alone. Make sure ports 80/443 reach this server for "
+                   "the challenge, or renewal will silently fail.")
+
     tls_entries = {k: v for _, k, v in sections.get("tls", [])}
     if "tls" in sections:
         for key in ("cert", "key"):
@@ -314,10 +529,11 @@ def check_hysteria(report: Report, path: Path, cert_paths: list) -> None:
                            "copies the new files here.")
                 if key == "cert" and exists:
                     cert_paths.append(Path(p))
-    else:
+    elif "acme" not in sections:
         report.add(section, WARN, "No tls section found",
                    "Without a real certificate, clients cannot verify the server.",
-                   "Configure tls.cert / tls.key with a valid certificate.")
+                   "Configure tls.cert / tls.key with a valid certificate, "
+                   "or use ACME mode (acme.domains + acme.email).")
 
     if "masquerade" in sections:
         report.add(section, PASS, "Masquerade configured",
@@ -667,10 +883,11 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="reality-doctor",
         description="Read-only security audit for self-hosted Xray "
-                    "(VLESS+REALITY) and Hysteria2 nodes, plus a "
+                    "and sing-box (VLESS+REALITY) and Hysteria2 nodes, plus a "
                     "mihomo/Clash client config checker. Never modifies "
                     "anything and never prints secrets.")
     parser.add_argument("--xray", metavar="PATH", help="Xray JSON config")
+    parser.add_argument("--singbox", metavar="PATH", help="sing-box JSON config")
     parser.add_argument("--hysteria", metavar="PATH", help="Hysteria2 YAML config")
     parser.add_argument("--clash", metavar="PATH", help="mihomo/Clash YAML config")
     parser.add_argument("--cert", metavar="PATH", action="append", default=[],
@@ -688,21 +905,28 @@ def main(argv=None) -> int:
     cert_paths = [Path(p) for p in args.cert]
 
     xray_path = Path(args.xray) if args.xray else None
+    singbox_path = Path(args.singbox) if args.singbox else None
     hysteria_path = Path(args.hysteria) if args.hysteria else None
-    if not (args.xray or args.hysteria or args.clash):
+    if not (args.xray or args.singbox or args.hysteria or args.clash):
         # Auto-detect common server config locations.
         for candidate in DEFAULT_XRAY_PATHS:
             if Path(candidate).exists():
                 xray_path = Path(candidate)
                 break
+        for candidate in DEFAULT_SINGBOX_PATHS:
+            if Path(candidate).exists():
+                singbox_path = Path(candidate)
+                break
         for candidate in DEFAULT_HYSTERIA_PATHS:
             if Path(candidate).exists():
                 hysteria_path = Path(candidate)
                 break
-        if xray_path is None and hysteria_path is None and not args.json:
+        if (xray_path is None and singbox_path is None
+                and hysteria_path is None and not args.json):
             print("No config arguments given and no default config found in "
-                  f"{', '.join(DEFAULT_XRAY_PATHS + DEFAULT_HYSTERIA_PATHS)}.\n"
-                  "Pass --xray/--hysteria/--clash explicitly.", file=sys.stderr)
+                  f"{', '.join(DEFAULT_XRAY_PATHS + DEFAULT_SINGBOX_PATHS + DEFAULT_HYSTERIA_PATHS)}.\n"
+                  "Pass --xray/--singbox/--hysteria/--clash explicitly.",
+                  file=sys.stderr)
 
     try:
         if xray_path:
@@ -710,6 +934,12 @@ def main(argv=None) -> int:
                 print(f"error: Xray config not found: {xray_path}", file=sys.stderr)
                 return 2
             check_xray(report, xray_path)
+        if singbox_path:
+            if not singbox_path.exists():
+                print(f"error: sing-box config not found: {singbox_path}",
+                      file=sys.stderr)
+                return 2
+            check_singbox(report, singbox_path, cert_paths)
         if hysteria_path:
             if not hysteria_path.exists():
                 print(f"error: Hysteria2 config not found: {hysteria_path}",
