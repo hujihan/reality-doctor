@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -215,6 +216,145 @@ class FilePermTests(unittest.TestCase):
             report = rd.Report()
             rd.check_file_perm(report, p)
             self.assertIn(rd.WARN, statuses(report, "mode 640"))
+
+
+class PanelTests(unittest.TestCase):
+    """Panel auto-detection: existence only, databases never read.
+    All paths are fake temp-dir layouts; no real panel involved."""
+
+    def _layout(self, td):
+        root = Path(td)
+        return {
+            "xui_config": root / "x-ui" / "bin" / "config.json",
+            "xui_db": root / "etc-x-ui" / "x-ui.db",
+            "sui_db": root / "s-ui" / "db" / "s-ui.db",
+        }
+
+    def _write(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_panel_paths_are_default_candidates(self):
+        self.assertEqual(rd.PANEL_XUI_CONFIG,
+                         "/usr/local/x-ui/bin/config.json")
+        self.assertEqual(rd.PANEL_XUI_DB, "/etc/x-ui/x-ui.db")
+        self.assertEqual(rd.PANEL_SUI_DB, "/usr/local/s-ui/db/s-ui.db")
+        self.assertIn(rd.PANEL_XUI_CONFIG, rd.DEFAULT_XRAY_PATHS)
+
+    def test_panel_config_detected_and_audited(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._layout(td)
+            self._write(paths["xui_config"], (FIXTURES / "xray-steal-self.json")
+                        .read_text(encoding="utf-8"))
+            self._write(paths["xui_db"], "FAKE_DB_CONTENT")
+            report = rd.Report()
+            found = rd.check_panels(
+                report, audited_xray_path=paths["xui_config"], **paths)
+            rd.check_xray(report, paths["xui_config"])
+            self.assertTrue(found)
+            self.assertIn(rd.INFO, statuses(report, "panel-generated"))
+            self.assertIn(rd.PASS, statuses(report, "steal-self"))
+            text = rd.render_text(report)
+            self.assertIn("overwritten", text)
+            self.assertIn("panel UI", text)
+            self.assertNotIn("FAKE_DB_CONTENT", text)
+            for secret in FAKE_SECRETS:
+                self.assertNotIn(secret, text)
+
+    def test_panel_config_present_but_not_audited(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._layout(td)
+            self._write(paths["xui_config"], "{}")
+            report = rd.Report()
+            self.assertTrue(rd.check_panels(report, **paths))
+            self.assertIn(rd.INFO, statuses(report, "config present"))
+            fixes = [r.fix for r in report.results if r.fix]
+            self.assertTrue(any("--xray" in f for f in fixes))
+
+    def test_xui_db_without_config_warns(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._layout(td)
+            self._write(paths["xui_db"], "FAKE_DB_CONTENT")
+            report = rd.Report()
+            self.assertTrue(rd.check_panels(report, **paths))
+            self.assertIn(rd.WARN, statuses(report, "no generated"))
+            text = rd.render_text(report)
+            self.assertIn("may not be running", text)
+            self.assertNotIn("FAKE_DB_CONTENT", text)
+
+    def test_sui_db_reported_not_read(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._layout(td)
+            # Junk that must never appear in the report: proves the
+            # database file is not opened.
+            self._write(paths["sui_db"],
+                        "FAKE_PASSWORD_DO_NOT_USE "
+                        "00000000-1111-2222-3333-444444444444")
+            report = rd.Report()
+            self.assertTrue(rd.check_panels(report, **paths))
+            self.assertIn(rd.WARN, statuses(report, "not audited"))
+            fixes = [r.fix for r in report.results if r.fix]
+            self.assertTrue(any("--singbox" in f for f in fixes))
+            text = rd.render_text(report) + rd.render_json(report)
+            for secret in FAKE_SECRETS:
+                self.assertNotIn(secret, text)
+
+    def test_sui_with_singbox_audited_is_info(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._layout(td)
+            self._write(paths["sui_db"], "FAKE_DB_CONTENT")
+            report = rd.Report()
+            rd.check_panels(report, singbox_audited=True, **paths)
+            self.assertIn(rd.INFO, statuses(report, "s-ui panel detected"))
+            self.assertNotIn(rd.WARN, statuses(report, "s-ui"))
+
+    def test_no_panels_no_results(self):
+        with tempfile.TemporaryDirectory() as td:
+            report = rd.Report()
+            self.assertFalse(rd.check_panels(report, **self._layout(td)))
+            self.assertEqual(report.results, [])
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = rd.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_auto_detects_panel_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._layout(td)
+            self._write(paths["xui_config"], (FIXTURES / "xray-steal-self.json")
+                        .read_text(encoding="utf-8"))
+            with mock.patch.object(
+                    rd, "DEFAULT_XRAY_PATHS", (str(paths["xui_config"]),)), \
+                 mock.patch.object(rd, "DEFAULT_SINGBOX_PATHS", ()), \
+                 mock.patch.object(rd, "DEFAULT_HYSTERIA_PATHS", ()), \
+                 mock.patch.object(rd, "PANEL_XUI_CONFIG",
+                                   str(paths["xui_config"])), \
+                 mock.patch.object(rd, "PANEL_XUI_DB", str(paths["xui_db"])), \
+                 mock.patch.object(rd, "PANEL_SUI_DB", str(paths["sui_db"])):
+                code, out, err = self._run_cli(["--no-host-checks"])
+            self.assertEqual(code, 0)
+            self.assertIn("[Panels]", out)
+            self.assertIn("panel-generated", out)
+            self.assertIn("[Xray]", out)
+            self.assertNotIn("No config arguments", err)
+
+    def test_cli_sui_only_suppresses_no_config_hint(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._layout(td)
+            self._write(paths["sui_db"], "FAKE_DB_CONTENT")
+            with mock.patch.object(rd, "DEFAULT_XRAY_PATHS", ()), \
+                 mock.patch.object(rd, "DEFAULT_SINGBOX_PATHS", ()), \
+                 mock.patch.object(rd, "DEFAULT_HYSTERIA_PATHS", ()), \
+                 mock.patch.object(rd, "PANEL_XUI_CONFIG",
+                                   str(paths["xui_config"])), \
+                 mock.patch.object(rd, "PANEL_XUI_DB", str(paths["xui_db"])), \
+                 mock.patch.object(rd, "PANEL_SUI_DB", str(paths["sui_db"])):
+                code, out, err = self._run_cli(["--no-host-checks"])
+            self.assertEqual(code, 0)
+            self.assertIn("not audited", out)
+            self.assertNotIn("No config arguments", err)
 
 
 class CliTests(unittest.TestCase):
