@@ -1,0 +1,33 @@
+{
+  // Sanitized fixture: sing-box client with broken outbounds — REALITY
+  // without public_key/short_id/server_name/uTLS, packetaddr encoding,
+  // tcp-only network, and Hysteria2 with insecure TLS. All values fake.
+  "log": { "disabled": true },
+  "inbounds": [
+    { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080 }
+  ],
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-out",
+      "server": "203.0.113.10",
+      "server_port": 443,
+      "uuid": "00000000-1111-2222-3333-444444444444",
+      "network": "tcp",
+      "packet_encoding": "packetaddr",
+      "tls": {
+        "enabled": true,
+        "reality": { "enabled": true }
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2-out",
+      "server": "203.0.113.10",
+      "server_port": 8443,
+      "password": "FAKE_PASSWORD_DO_NOT_USE",
+      "tls": { "enabled": true, "insecure": true }
+    },
+    { "type": "direct", "tag": "direct" }
+  ]
+}

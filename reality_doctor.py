@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """reality-doctor — read-only security audit for self-hosted Xray/sing-box/Hysteria2 nodes.
 
+Audits server configs (Xray / sing-box inbounds, Hysteria2) and client
+configs (mihomo/Clash proxies, sing-box VLESS/Hysteria2 outbounds).
+
 Single file, Python 3 standard library only, works offline, never modifies
 anything, and never prints secrets (passwords, private keys, UUIDs).
 
@@ -33,7 +36,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 PASS, WARN, FAIL, INFO = "PASS", "WARN", "FAIL", "INFO"
 
@@ -304,6 +307,10 @@ SINGBOX_AUTH_TYPES = {
     "shadowsocks", "anytls",
 }
 
+# Outbound (client) types audited below; other outbounds (direct,
+# selector, urltest, ...) carry no node credentials to check.
+SINGBOX_CLIENT_TYPES = {"vless", "hysteria2"}
+
 
 def check_singbox(report: Report, path: Path, cert_paths: list) -> None:
     section = "sing-box"
@@ -328,8 +335,15 @@ def check_singbox(report: Report, path: Path, cert_paths: list) -> None:
                    'Set "log": {"disabled": true} if you do not need logs.')
 
     inbounds = cfg.get("inbounds") or []
-    if not inbounds:
-        report.add(section, INFO, "No inbounds found",
+    outbounds = cfg.get("outbounds") or []
+    auditable_outbounds = [
+        ob for ob in outbounds
+        if isinstance(ob, dict)
+        and str(ob.get("type") or "").lower() in SINGBOX_CLIENT_TYPES
+    ]
+    if not inbounds and not auditable_outbounds:
+        report.add(section, INFO,
+                   "No inbounds or client outbounds found",
                    "Nothing to audit in this sing-box config.")
         return
 
@@ -435,6 +449,216 @@ def check_singbox(report: Report, path: Path, cert_paths: list) -> None:
                                "cert renewal copies the new files here.")
                     if key == "certificate_path" and exists:
                         cert_paths.append(Path(str(cert_file)))
+
+    check_singbox_outbounds(report, outbounds)
+
+
+def check_singbox_outbounds(report: Report, outbounds) -> None:
+    """Audit sing-box client outbounds (VLESS / Hysteria2).
+
+    Field names follow the official sing-box outbound/TLS docs:
+    tls.reality.{enabled,public_key,short_id}, tls.{enabled,server_name,
+    insecure}, tls.utls.enabled, flow, packet_encoding. Server address,
+    server_name and all credentials are checked for presence only and
+    never printed (same policy as the mihomo client checks).
+    """
+    section = "sing-box client"
+    for idx, ob in enumerate(outbounds, 1):
+        if not isinstance(ob, dict):
+            continue
+        ob_type = str(ob.get("type") or "").lower()
+        if ob_type not in SINGBOX_CLIENT_TYPES:
+            continue
+        tag = ob.get("tag")
+        label = f"Outbound '{tag}'" if tag else f"Outbound #{idx}"
+        label += f" ({ob_type}"
+        if ob.get("server_port"):
+            label += f", port {ob['server_port']}"
+        label += ")"
+
+        # --- server address (presence only, value never printed) ---
+        if ob.get("server"):
+            report.add(section, PASS, f"{label}: server configured",
+                       "Server address present (value not printed).")
+        elif ob_type == "hysteria2" and ob.get("realm"):
+            report.add(section, INFO, f"{label}: uses realm rendezvous",
+                       "No server field, but a realm is configured "
+                       "(the two conflict, so this is expected).")
+        else:
+            report.add(section, FAIL, f"{label}: server missing",
+                       "The server address is a required field; without "
+                       "it the outbound cannot connect.",
+                       "Set server to your node's address.")
+
+        tls = ob.get("tls") or {}
+        if not isinstance(tls, dict):
+            tls = {}
+        reality = tls.get("reality") or {}
+        if not isinstance(reality, dict):
+            reality = {}
+
+        # --- credentials (presence only, never printed) ---
+        if ob_type == "vless":
+            if ob.get("uuid"):
+                report.add(section, PASS, f"{label}: uuid configured",
+                           "UUID present (value not printed).")
+            else:
+                report.add(section, FAIL, f"{label}: uuid missing",
+                           "VLESS needs a uuid to authenticate to the "
+                           "server.",
+                           "Set uuid to the user id from your node.")
+        else:  # hysteria2
+            if ob.get("password"):
+                report.add(section, PASS, f"{label}: password configured",
+                           "Password present (value not printed).")
+            else:
+                report.add(section, FAIL, f"{label}: password missing",
+                           "Hysteria2 needs a password to authenticate "
+                           "to the server.",
+                           "Set password to your node's auth password.")
+
+        # --- TLS / REALITY ---
+        if ob_type == "vless" and reality.get("enabled"):
+            if tls.get("enabled"):
+                report.add(section, PASS, f"{label}: REALITY enabled",
+                           "tls.enabled and tls.reality.enabled are true.")
+            else:
+                report.add(section, FAIL,
+                           f"{label}: REALITY enabled but tls.enabled "
+                           "is not true",
+                           "REALITY settings only take effect when "
+                           "tls.enabled is true; without it this outbound "
+                           "may connect without REALITY protection.",
+                           'Set "tls": {"enabled": true, ...} alongside '
+                           "the reality block.")
+            if reality.get("public_key"):
+                report.add(section, PASS,
+                           f"{label}: reality public_key configured",
+                           "Public key present (value not printed).")
+            else:
+                report.add(section, FAIL,
+                           f"{label}: reality public_key missing",
+                           "Without the server's public_key the client "
+                           "cannot verify it is talking to your server.",
+                           "Set tls.reality.public_key from your node's "
+                           "REALITY keypair.")
+            if reality.get("short_id"):
+                report.add(section, PASS,
+                           f"{label}: reality short_id configured",
+                           "Short id present (value not printed).")
+            else:
+                report.add(section, WARN,
+                           f"{label}: reality short_id missing/empty",
+                           "If the server expects a short_id, connections "
+                           "are rejected; an empty one also weakens "
+                           "client authentication.",
+                           "Set tls.reality.short_id to one of the "
+                           "server's shortIds.")
+            if tls.get("server_name"):
+                report.add(section, PASS,
+                           f"{label}: tls server_name configured",
+                           "Server name present (value not printed).")
+            else:
+                report.add(section, WARN,
+                           f"{label}: tls server_name missing",
+                           "The SNI must match the server's "
+                           "serverNames/decoy, or the REALITY handshake "
+                           "is rejected.",
+                           "Set tls.server_name to your decoy domain.")
+            utls = tls.get("utls") or {}
+            if isinstance(utls, dict) and utls.get("enabled"):
+                report.add(section, PASS, f"{label}: uTLS enabled",
+                           "uTLS fingerprinting is on, as the sing-box "
+                           "REALITY client requires.")
+            else:
+                report.add(section, WARN, f"{label}: uTLS not enabled",
+                           "The sing-box REALITY client requires uTLS; "
+                           "without tls.utls.enabled the outbound may "
+                           "fail to start or connect.",
+                           'Set "utls": {"enabled": true, '
+                           '"fingerprint": "chrome"} inside tls.')
+        elif tls.get("enabled"):
+            report.add(section, PASS, f"{label}: TLS enabled",
+                       "tls.enabled is true.")
+            if tls.get("server_name"):
+                report.add(section, PASS,
+                           f"{label}: tls server_name configured",
+                           "Server name present (value not printed).")
+            else:
+                report.add(section, WARN,
+                           f"{label}: tls server_name missing",
+                           "Without server_name, certificate "
+                           "verification relies on the server address; "
+                           "if server is an IP, verification will fail "
+                           "or tempt insecure: true.",
+                           "Set tls.server_name to the domain on the "
+                           "server's certificate.")
+        elif ob_type == "hysteria2":
+            report.add(section, FAIL, f"{label}: TLS not enabled",
+                       "Hysteria2 requires TLS (it runs over QUIC); "
+                       "the tls block is required in sing-box.",
+                       "Enable tls with server_name matching the "
+                       "server's certificate.")
+        else:  # vless without TLS or REALITY
+            report.add(section, WARN, f"{label}: TLS not enabled",
+                       "Plain VLESS without TLS/REALITY sends traffic "
+                       "unencrypted and is easy to fingerprint.",
+                       "Enable tls (ideally REALITY) on this outbound, "
+                       "unless it only runs inside another tunnel.")
+
+        if tls.get("insecure") is True:
+            report.add(section, WARN,
+                       f"{label}: tls.insecure is true",
+                       "Certificate verification is skipped, so a "
+                       "man-in-the-middle can impersonate your server.",
+                       "Set tls.insecure to false and fix server_name / "
+                       "the server certificate instead.")
+
+        # --- VLESS flow / UDP packet encoding / network ---
+        if ob_type == "vless":
+            flow = str(ob.get("flow") or "")
+            if flow == "xtls-rprx-vision":
+                report.add(section, PASS, f"{label}: flow xtls-rprx-vision")
+            elif flow:
+                report.add(section, WARN, f"{label}: unknown flow",
+                           "sing-box only supports flow "
+                           "xtls-rprx-vision for VLESS; other values "
+                           "will not match the server.",
+                           "Set flow to xtls-rprx-vision or remove it, "
+                           "matching the server's user flow.")
+            else:
+                report.add(section, INFO, f"{label}: flow not set",
+                           "flow must match the server's user flow; if "
+                           "the server expects xtls-rprx-vision, "
+                           "connections without it are rejected.")
+            encoding = str(ob.get("packet_encoding") or "").lower()
+            if encoding in ("", "xudp"):
+                report.add(section, PASS,
+                           f"{label}: packet_encoding xudp",
+                           "UDP is encapsulated via Xray's XUDP encoding"
+                           + (" (the sing-box default)."
+                              if not encoding else "."))
+            elif encoding == "packetaddr":
+                report.add(section, WARN,
+                           f"{label}: packet_encoding is packetaddr",
+                           "packetaddr is the v2ray encoding; Xray "
+                           "servers expect xudp for UDP forwarding.",
+                           'Set "packet_encoding": "xudp".')
+            else:
+                report.add(section, WARN,
+                           f"{label}: unknown packet_encoding",
+                           "sing-box supports packet_encoding xudp "
+                           "(default) or packetaddr; other values break "
+                           "UDP forwarding.",
+                           'Set "packet_encoding": "xudp".')
+            network = str(ob.get("network") or "").lower()
+            if network == "tcp":
+                report.add(section, WARN,
+                           f"{label}: network is tcp only",
+                           "UDP traffic (DNS, QUIC, games, calls) will "
+                           "not be forwarded through this outbound.",
+                           "Remove the network field (TCP+UDP by "
+                           "default) if you want UDP forwarded.")
 
 
 # --------------------------------------------------------------------------
@@ -961,8 +1185,9 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="reality-doctor",
         description="Read-only security audit for self-hosted Xray "
-                    "and sing-box (VLESS+REALITY) and Hysteria2 nodes, plus a "
-                    "mihomo/Clash client config checker. Detects 3x-ui/x-ui "
+                    "and sing-box (VLESS+REALITY) and Hysteria2 nodes, plus "
+                    "mihomo/Clash and sing-box client config checkers. "
+                    "Detects 3x-ui/x-ui "
                     "and s-ui panels without reading their databases. Never "
                     "modifies anything and never prints secrets.")
     parser.add_argument("--xray", metavar="PATH", help="Xray JSON config")

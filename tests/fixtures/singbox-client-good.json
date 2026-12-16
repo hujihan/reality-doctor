@@ -1,0 +1,42 @@
+{
+  // Sanitized fixture: sing-box client with a good VLESS+REALITY and a
+  // good Hysteria2 outbound. All values are fake.
+  "log": { "disabled": true },
+  "inbounds": [
+    { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080 }
+  ],
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-out",
+      "server": "node.example.com",
+      "server_port": 443,
+      "uuid": "00000000-1111-2222-3333-444444444444",
+      "flow": "xtls-rprx-vision",
+      "packet_encoding": "xudp",
+      "tls": {
+        "enabled": true,
+        "server_name": "node.example.com",
+        "utls": { "enabled": true, "fingerprint": "chrome" },
+        "reality": {
+          "enabled": true,
+          "public_key": "FAKE_PUBLIC_KEY_DO_NOT_USE_000000000000000000000",
+          "short_id": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2-out",
+      "server": "node.example.com",
+      "server_port": 8443,
+      "password": "FAKE_PASSWORD_DO_NOT_USE",
+      "tls": {
+        "enabled": true,
+        "server_name": "node.example.com",
+        "insecure": false
+      }
+    },
+    { "type": "direct", "tag": "direct" }
+  ]
+}

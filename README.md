@@ -1,8 +1,9 @@
 # reality-doctor
 
 **A read-only security audit for self-hosted Xray and sing-box
-(VLESS+REALITY) and Hysteria2 nodes — one Python file, standard library
-only, works offline, never prints your secrets.**
+(VLESS+REALITY) and Hysteria2 nodes, plus mihomo/Clash and sing-box
+client configs — one Python file, standard library only, works
+offline, never prints your secrets.**
 
 ## Why
 
@@ -28,7 +29,11 @@ Two failure classes keep biting people who self-host proxy nodes:
    `udp: true` / `packet-encoding: xudp` on VLESS nodes.
 
 It also checks zero-log settings, sing-box inbound users and Hysteria2
-TLS, Hysteria2 auth/masquerade/TLS paths (including ACME mode),
+TLS, sing-box client outbounds (VLESS+REALITY `public_key`/`short_id`/
+`server_name`/uTLS presence, `flow`, `packet_encoding`, Hysteria2 TLS
+and the `tls.insecure: true` certificate-verification bypass — server
+address and credentials are checked for presence only, never printed),
+Hysteria2 auth/masquerade/TLS paths (including ACME mode),
 certificate expiry, subscription-file permissions (the classic
 "uploaded as 640, nginx returns 403"), fail2ban, BBR/fq, UFW, and
 listening sockets. Panel-managed nodes are covered too: it
@@ -63,7 +68,9 @@ python3 reality_doctor.py \
 
 Options: `--cert PATH` (repeatable), `--file-perm PATH` (repeatable),
 `--json` for machine-readable output, `--no-host-checks` to skip
-fail2ban/BBR/UFW/socket checks, `--version`.
+fail2ban/BBR/UFW/socket checks, `--version`. `--singbox` accepts a
+server config, a client config, or one that is both — inbounds and
+VLESS/Hysteria2 outbounds are audited in the same run.
 
 Exit codes: `0` = no FAIL, `1` = at least one FAIL, `2` = usage/file
 error — so it drops into cron or CI as a guard.
@@ -77,7 +84,7 @@ Real output from running it against this repo's test fixtures
 $ python3 reality_doctor.py --xray tests/fixtures/xray-external-dest.json \
     --hysteria tests/fixtures/hysteria.yaml \
     --clash tests/fixtures/clash-bad-mlkem.yaml --no-host-checks
-reality-doctor 0.3.0 — read-only audit
+reality-doctor 0.4.0 — read-only audit
 
 Checked:
   - xray: tests/fixtures/xray-external-dest.json
@@ -132,6 +139,13 @@ Summary: 4 pass, 8 warn, 2 fail, 4 info
 | mihomo | `support-x25519mlkem768` outside `reality-opts` | FAIL |
 | mihomo | MLKEM768 flag missing on REALITY proxy | WARN |
 | mihomo | VLESS without `udp: true` / `packet-encoding: xudp` | WARN |
+| sing-box client | VLESS REALITY enabled but `tls.enabled` not true | FAIL (REALITY would not take effect) |
+| sing-box client | REALITY `public_key` missing | FAIL (value never printed) |
+| sing-box client | REALITY `short_id` / `tls.server_name` missing, uTLS not enabled | WARN (values never printed) |
+| sing-box client | VLESS without TLS/REALITY | WARN (plaintext); Hysteria2 outbound without TLS FAIL |
+| sing-box client | `tls.insecure: true` | WARN (certificate verification skipped) |
+| sing-box client | `packet_encoding: packetaddr`, `network: tcp` only, unknown `flow` | WARN; `flow` unset INFO (must match server) |
+| sing-box client | `server` / `uuid` / `password` missing | FAIL (values never printed) |
 | Panels | 3x-ui/x-ui generated config (`/usr/local/x-ui/bin/config.json`) | auto-detected + audited; INFO that hand edits are overwritten — change settings in the panel UI |
 | Panels | 3x-ui/x-ui database present, no generated config | WARN (panel may not be running / Xray core not started) |
 | Panels | s-ui database present (`/usr/local/s-ui/db/s-ui.db`) | WARN not audited (config lives in the database, never read); export it and pass `--singbox` — INFO if a sing-box config is already being audited |
@@ -163,13 +177,13 @@ never commit a real config.
 ## Roadmap
 
 - Optional `--fix` dry-run diffs (still never writes without confirmation)
-- More client checks (sing-box client outbounds)
 
 ## 中文说明
 
 reality-doctor 是一个只读的安全体检工具，面向自建 Xray、sing-box
-（VLESS+REALITY）和 Hysteria2 节点，外加 mihomo/Clash 客户端配置检查。
-单文件、仅用 Python 标准库、离线运行、不改任何配置、不打印密码/私钥/UUID。
+（VLESS+REALITY）和 Hysteria2 节点，外加 mihomo/Clash 与 sing-box
+客户端配置检查。单文件、仅用 Python 标准库、离线运行、不改任何配置、
+不打印密码/私钥/UUID。
 
 它主要防两个坑：一是 REALITY 的 `dest`（sing-box 里是
 `tls.reality.handshake.server`）指向大厂 CDN/热门站点时，未认证
@@ -178,7 +192,11 @@ reality-doctor 是一个只读的安全体检工具，面向自建 Xray、sing-b
 mihomo 里 `support-x25519mlkem768: true` 必须
 写在 `reality-opts` 里面，写在代理顶层会被静默忽略，导致连不上
 Xray 26.7.11+ 的服务端。另外还查零日志、sing-box 入站用户与
-Hysteria2 入站 TLS、Hysteria2 认证/伪装/证书路径（含 ACME 模式）、
+Hysteria2 入站 TLS、sing-box 客户端 outbound（VLESS+REALITY 的
+`public_key`/`short_id`/`server_name`/uTLS 是否齐全、`flow`、
+`packet_encoding`，以及 Hysteria2 的 TLS 与 `tls.insecure: true`
+跳过证书校验；服务器地址和密钥只查存在、绝不打印）、
+Hysteria2 认证/伪装/证书路径（含 ACME 模式）、
 证书到期、订阅文件权限（640 导致 nginx 403）、fail2ban、BBR、UFW。
 面板节点也能查：自动探测 3x-ui/x-ui 生成的 Xray 配置
 （`/usr/local/x-ui/bin/config.json`）并审计，提醒手改会被面板覆盖、
@@ -187,7 +205,9 @@ Hysteria2 入站 TLS、Hysteria2 认证/伪装/证书路径（含 ACME 模式）
 s-ui 导出配置后用 `--singbox` 指定。
 
 用法：`python3 reality_doctor.py` 自动探测常见配置路径（含面板生成
-配置），或用 `--xray/--singbox/--hysteria/--clash` 指定。退出码 0 无
+配置），或用 `--xray/--singbox/--hysteria/--clash` 指定；`--singbox`
+可以指服务端配置、客户端配置或两者兼有的配置，入站和
+VLESS/Hysteria2 出站会在同一次运行里一起查。退出码 0 无
 FAIL、1 有 FAIL、2 参数/文件错误，可放进 cron 做守卫。
 
 ## License

@@ -16,7 +16,8 @@ import reality_doctor as rd  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 FAKE_SECRETS = (
-    "FAKE_PRIVATE_KEY", "FAKE_PASSWORD", "FAKE_OBFS_PASSWORD",
+    "FAKE_PRIVATE_KEY", "FAKE_PUBLIC_KEY", "FAKE_PASSWORD",
+    "FAKE_OBFS_PASSWORD",
     "00000000-1111-2222-3333-444444444444",
     "admin@example.com",
 )
@@ -101,6 +102,117 @@ class SingBoxTests(unittest.TestCase):
         text = rd.render_text(report)
         for secret in FAKE_SECRETS:
             self.assertNotIn(secret, text)
+
+
+class SingBoxClientTests(unittest.TestCase):
+    """sing-box client outbound checks (VLESS / Hysteria2).
+
+    Server address, server_name and credentials are presence-only:
+    fixture values must never appear in the report.
+    """
+
+    def _report_for_outbounds(self, outbounds):
+        # No inbounds at all: a client-only config must still audit.
+        cfg = {"log": {"disabled": True}, "outbounds": outbounds}
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            report, certs = rd.Report(), []
+            rd.check_singbox(report, p, certs)
+            return report
+
+    def test_good_client_passes(self):
+        report, certs = rd.Report(), []
+        rd.check_singbox(report, FIXTURES / "singbox-client-good.json", certs)
+        self.assertIn(rd.PASS, statuses(report, "REALITY enabled"))
+        self.assertIn(rd.PASS, statuses(report, "public_key configured"))
+        self.assertIn(rd.PASS, statuses(report, "short_id configured"))
+        self.assertIn(rd.PASS, statuses(report, "uTLS enabled"))
+        self.assertIn(rd.PASS, statuses(report, "flow xtls-rprx-vision"))
+        self.assertIn(rd.PASS, statuses(report, "packet_encoding xudp"))
+        self.assertIn(rd.PASS, statuses(report, "TLS enabled"))
+        self.assertFalse(report.has_fail)
+        text = rd.render_text(report) + rd.render_json(report)
+        self.assertNotIn("node.example.com", text)
+        for secret in FAKE_SECRETS:
+            self.assertNotIn(secret, text)
+
+    def test_bad_client_warns_and_fails(self):
+        report, certs = rd.Report(), []
+        rd.check_singbox(report, FIXTURES / "singbox-client-bad.json", certs)
+        self.assertIn(rd.FAIL, statuses(report, "public_key missing"))
+        self.assertIn(rd.WARN, statuses(report, "short_id missing"))
+        self.assertIn(rd.WARN, statuses(report, "server_name missing"))
+        self.assertIn(rd.WARN, statuses(report, "uTLS not enabled"))
+        self.assertIn(rd.WARN, statuses(report, "tls.insecure is true"))
+        self.assertIn(rd.WARN, statuses(report, "packet_encoding is packetaddr"))
+        self.assertIn(rd.WARN, statuses(report, "network is tcp only"))
+        self.assertIn(rd.INFO, statuses(report, "flow not set"))
+        self.assertTrue(report.has_fail)
+        text = rd.render_text(report) + rd.render_json(report)
+        self.assertNotIn("203.0.113.10", text)
+        for secret in FAKE_SECRETS:
+            self.assertNotIn(secret, text)
+
+    def test_client_only_config_without_inbounds(self):
+        report = self._report_for_outbounds([{
+            "type": "vless", "tag": "vless-out",
+            "server": "node.example.com", "server_port": 443,
+            "uuid": "00000000-1111-2222-3333-444444444444",
+            "flow": "xtls-rprx-vision",
+            # packet_encoding absent: xudp is the sing-box default.
+            "tls": {
+                "enabled": True, "server_name": "node.example.com",
+                "utls": {"enabled": True, "fingerprint": "chrome"},
+                "reality": {
+                    "enabled": True,
+                    "public_key": "FAKE_PUBLIC_KEY_DO_NOT_USE",
+                    "short_id": "0123456789abcdef",
+                },
+            },
+        }])
+        self.assertIn(rd.PASS, statuses(report, "REALITY enabled"))
+        self.assertIn(rd.PASS, statuses(report, "packet_encoding xudp"))
+        self.assertEqual(statuses(report, "No inbounds"), [])
+        self.assertFalse(report.has_fail)
+
+    def test_reality_without_tls_enabled_fails(self):
+        report = self._report_for_outbounds([{
+            "type": "vless", "tag": "vless-out",
+            "server": "node.example.com", "server_port": 443,
+            "uuid": "00000000-1111-2222-3333-444444444444",
+            "tls": {"reality": {
+                "enabled": True,
+                "public_key": "FAKE_PUBLIC_KEY_DO_NOT_USE",
+                "short_id": "0123456789abcdef",
+            }},
+        }])
+        self.assertIn(rd.FAIL, statuses(report, "tls.enabled is not true"))
+        self.assertTrue(report.has_fail)
+
+    def test_plaintext_vless_warns_hy2_without_tls_fails(self):
+        report = self._report_for_outbounds([
+            {"type": "vless", "tag": "vless-out",
+             "server": "node.example.com", "server_port": 443,
+             "uuid": "00000000-1111-2222-3333-444444444444"},
+            {"type": "hysteria2", "tag": "hy2-out",
+             "server": "node.example.com", "server_port": 8443,
+             "password": "FAKE_PASSWORD_DO_NOT_USE"},
+        ])
+        tls_statuses = statuses(report, "TLS not enabled")
+        self.assertIn(rd.WARN, tls_statuses)   # plaintext VLESS
+        self.assertIn(rd.FAIL, tls_statuses)   # Hysteria2 requires TLS
+        self.assertTrue(report.has_fail)
+
+    def test_missing_server_and_credentials_fail(self):
+        report = self._report_for_outbounds([
+            {"type": "vless", "tag": "vless-out"},
+            {"type": "hysteria2", "tag": "hy2-out"},
+        ])
+        self.assertEqual(statuses(report, "server missing"),
+                         [rd.FAIL, rd.FAIL])
+        self.assertIn(rd.FAIL, statuses(report, "uuid missing"))
+        self.assertIn(rd.FAIL, statuses(report, "password missing"))
 
 
 class XverTests(unittest.TestCase):
@@ -388,6 +500,19 @@ class CliTests(unittest.TestCase):
             "--singbox", str(FIXTURES / "singbox-external-handshake.json"),
             "--no-host-checks"])
         self.assertEqual(code, 1)
+
+    def test_singbox_client_exit_codes(self):
+        code, out, _ = self.run_cli([
+            "--singbox", str(FIXTURES / "singbox-client-good.json"),
+            "--no-host-checks"])
+        self.assertEqual(code, 0)
+        self.assertIn("[sing-box client]", out)
+        self.assertIn("reality-doctor 0.4.0", out)
+        code, out, _ = self.run_cli([
+            "--singbox", str(FIXTURES / "singbox-client-bad.json"),
+            "--no-host-checks"])
+        self.assertEqual(code, 1)
+        self.assertIn("tls.insecure is true", out)
 
     def test_exit_code_missing_file(self):
         code, _, err = self.run_cli(["--xray", "/nonexistent/config.json"])
