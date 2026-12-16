@@ -1,5 +1,6 @@
 """Tests for reality-doctor. Run: python3 -m unittest discover -s tests"""
 
+import hashlib
 import io
 import json
 import os
@@ -507,7 +508,7 @@ class CliTests(unittest.TestCase):
             "--no-host-checks"])
         self.assertEqual(code, 0)
         self.assertIn("[sing-box client]", out)
-        self.assertIn("reality-doctor 0.4.0", out)
+        self.assertIn("reality-doctor 0.5.0", out)
         code, out, _ = self.run_cli([
             "--singbox", str(FIXTURES / "singbox-client-bad.json"),
             "--no-host-checks"])
@@ -527,6 +528,108 @@ class CliTests(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual(data["tool"], "reality-doctor")
         self.assertGreater(data["summary"]["PASS"], 0)
+
+
+class FixDryRunTests(unittest.TestCase):
+    """--fix prints diffs only: input files must stay byte-identical."""
+
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = rd.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _copies(self, td):
+        paths = {}
+        for name in ("xray-external-dest.json", "clash-bad-mlkem.yaml",
+                     "singbox-client-bad.json"):
+            dst = Path(td) / name
+            dst.write_bytes((FIXTURES / name).read_bytes())
+            paths[name] = dst
+        return paths
+
+    @staticmethod
+    def _hashes(paths):
+        return {n: hashlib.sha256(p.read_bytes()).hexdigest()
+                for n, p in paths.items()}
+
+    def test_fix_prints_diffs_and_never_writes(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._copies(td)
+            before = self._hashes(paths)
+            code, out, _ = self.run_cli([
+                "--xray", str(paths["xray-external-dest.json"]),
+                "--clash", str(paths["clash-bad-mlkem.yaml"]),
+                "--singbox", str(paths["singbox-client-bad.json"]),
+                "--no-host-checks", "--fix"])
+            self.assertEqual(code, 1)  # exit codes unchanged by --fix
+            self.assertEqual(before, self._hashes(paths))
+            self.assertIn("dry-run only: nothing will be written", out)
+            self.assertIn("[Fix preview", out)
+            # Xray zero-log, sing-box insecure, mihomo placement/udp/xudp.
+            self.assertIn('+    "access": "none"', out)
+            self.assertIn('+    "error": "none"', out)
+            self.assertIn('+    "loglevel": "none"', out)
+            self.assertIn('-        "insecure": true', out)
+            self.assertIn('+        "insecure": false', out)
+            self.assertIn("-    support-x25519mlkem768: true", out)
+            self.assertIn("+      support-x25519mlkem768: true", out)
+            self.assertIn("+    udp: true", out)
+            self.assertIn("+    packet-encoding: xudp", out)
+            # Secrets / server addresses never appear, even in diffs.
+            for secret in FAKE_SECRETS:
+                self.assertNotIn(secret, out)
+            self.assertNotIn("203.0.113.10", out.split("[Fix preview")[1])
+
+    def test_fix_json_includes_fixes(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._copies(td)
+            before = self._hashes(paths)
+            code, out, _ = self.run_cli([
+                "--clash", str(paths["clash-bad-mlkem.yaml"]),
+                "--no-host-checks", "--fix", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(before, self._hashes(paths))
+            data = json.loads(out)
+            self.assertEqual(len(data["fixes"]), 1)
+            fix = data["fixes"][0]
+            self.assertEqual(set(fix), {"file", "description", "diff"})
+            self.assertIn("clash-bad-mlkem.yaml", fix["file"])
+            self.assertIn("+    udp: true", fix["diff"])
+            for secret in FAKE_SECRETS:
+                self.assertNotIn(secret, out)
+
+    def test_fix_never_suggests_dest_value(self):
+        # Logging already off, only problem is a big-CDN dest: no diff
+        # may be generated for dest (needs the user's decoy setup).
+        cfg = {"log": {"access": "none", "error": "none",
+                       "loglevel": "none"},
+               "inbounds": [{"port": 443, "protocol": "vless",
+                             "streamSettings": {
+                                 "security": "reality",
+                                 "realitySettings": {
+                                     "dest": "www.microsoft.com:443",
+                                     "serverNames": ["www.microsoft.com"],
+                                     "shortIds": ["0123456789abcdef"]}}}]}
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            code, out, _ = self.run_cli(
+                ["--xray", str(p), "--no-host-checks", "--fix"])
+            self.assertEqual(code, 1)
+            self.assertEqual(
+                digest, hashlib.sha256(p.read_bytes()).hexdigest())
+            self.assertIn("No safe automatic fix suggestions", out)
+            self.assertIn("steal-self", out)  # textual advice stands
+            self.assertNotIn("+++ b/", out)
+
+    def test_fix_help_says_never_writes(self):
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit):
+            rd.main(["--help"])
+        self.assertIn("--fix", out.getvalue())
+        self.assertIn("Never writes files", out.getvalue())
 
 
 if __name__ == "__main__":

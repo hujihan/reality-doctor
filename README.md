@@ -67,13 +67,38 @@ python3 reality_doctor.py \
 ```
 
 Options: `--cert PATH` (repeatable), `--file-perm PATH` (repeatable),
-`--json` for machine-readable output, `--no-host-checks` to skip
+`--json` for machine-readable output, `--fix` for a dry-run fix
+preview (below), `--no-host-checks` to skip
 fail2ban/BBR/UFW/socket checks, `--version`. `--singbox` accepts a
 server config, a client config, or one that is both — inbounds and
 VLESS/Hysteria2 outbounds are audited in the same run.
 
 Exit codes: `0` = no FAIL, `1` = at least one FAIL, `2` = usage/file
 error — so it drops into cron or CI as a guard.
+
+### Fix preview (`--fix`, dry-run only)
+
+Add `--fix` and, after the audit, reality-doctor prints a
+unified-diff preview of suggested changes for the unambiguous
+problems it found:
+
+- Xray logging enabled → set `log.access`/`error`/`loglevel` to `none`
+- mihomo `support-x25519mlkem768` at proxy top level → move it under
+  `reality-opts`; VLESS missing `udp: true` / `packet-encoding: xudp`
+  → add them
+- sing-box client Hysteria2 `tls.insecure: true` → `false`
+
+**`--fix` never writes files and never restarts services** — it only
+prints the diff; you apply any change you agree with by hand (for a
+3x-ui/x-ui panel-generated config, make the change in the panel UI,
+since the panel overwrites hand edits). REALITY `dest` /
+`handshake.server` is deliberately never auto-fixed: the right value
+depends on your own decoy setup, so the textual advice stands. JSON
+diffs are of the re-serialized config (formatting/comments may differ
+from your file), YAML edits are line-based and preserve other lines,
+and secret values are redacted in every diff. Combined with `--json`,
+the suggestions appear as a `fixes` list of
+`{file, description, diff}`. Exit codes are unchanged.
 
 ## Example output
 
@@ -84,7 +109,7 @@ Real output from running it against this repo's test fixtures
 $ python3 reality_doctor.py --xray tests/fixtures/xray-external-dest.json \
     --hysteria tests/fixtures/hysteria.yaml \
     --clash tests/fixtures/clash-bad-mlkem.yaml --no-host-checks
-reality-doctor 0.4.0 — read-only audit
+reality-doctor 0.5.0 — read-only audit
 
 Checked:
   - xray: tests/fixtures/xray-external-dest.json
@@ -154,7 +179,9 @@ Summary: 4 pass, 8 warn, 2 fail, 4 info
 
 - **Read-only.** It opens config files and runs read-only system queries
   (`systemctl is-active`, `ufw status`, `ss -tuln`, `openssl x509`).
-  It never writes, restarts, or reconfigures anything.
+  It never writes, restarts, or reconfigures anything — including
+  `--fix`, which is a dry-run diff preview only and leaves every
+  input file byte-identical.
 - **Secrets are never printed.** Passwords, private keys, UUIDs,
   shortIds and public keys are checked for presence only. Panel
   databases (3x-ui/x-ui, s-ui) are detected by file existence and
@@ -176,7 +203,8 @@ never commit a real config.
 
 ## Roadmap
 
-- Optional `--fix` dry-run diffs (still never writes without confirmation)
+The original roadmap is done. Ideas for new checks are welcome via
+GitHub issues.
 
 ## 中文说明
 
@@ -209,6 +237,19 @@ s-ui 导出配置后用 `--singbox` 指定。
 可以指服务端配置、客户端配置或两者兼有的配置，入站和
 VLESS/Hysteria2 出站会在同一次运行里一起查。退出码 0 无
 FAIL、1 有 FAIL、2 参数/文件错误，可放进 cron 做守卫。
+
+加 `--fix` 会在审计后打印一份统一 diff 格式的修改预览，只针对
+无歧义的问题：Xray 日志开启 → 把 `log.access`/`error`/`loglevel`
+设为 `none`；mihomo 里 `support-x25519mlkem768` 写在代理顶层 →
+移到 `reality-opts` 里面，VLESS 缺 `udp: true` /
+`packet-encoding: xudp` → 补上；sing-box 客户端 Hysteria2 的
+`tls.insecure: true` → 改为 `false`。**`--fix` 只是 dry-run 预览，
+绝不写任何文件、绝不重启服务**，改不改、怎么改由你手动决定
+（面板生成的配置要在面板里改，手改会被覆盖）。REALITY 的
+`dest`/`handshake.server` 故意不自动生成修改——正确的值取决于
+你自己的诱饵站设置，只给文字建议。diff 里的密钥值一律打码；
+和 `--json` 一起用时，预览会以 `fixes` 列表
+（`{file, description, diff}`）出现在 JSON 里，退出码不变。
 
 ## License
 
